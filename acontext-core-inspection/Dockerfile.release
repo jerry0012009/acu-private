@@ -7,5 +7,7 @@ LABEL org.opencontainers.image.revision=$BUILD_COMMIT_SHA \
 COPY deployment.py api_with_inspection.py usage_ledger.py preference_controls.py preference_document.py /app/
 COPY acu_learning_prompts.py preference_quality.py /app/acontext_core/llm/prompt/
 COPY inspection.py patch_preference_quality.py /app/
-RUN /app/.venv/bin/python /app/patch_preference_quality.py
+COPY learning_snapshot.py patch_learning_snapshot.py /app/
+COPY learning_events.py /app/acontext_core/service/learning_events.py
+RUN /app/.venv/bin/python /app/patch_preference_quality.py && /app/.venv/bin/python /app/patch_learning_snapshot.py
 CMD ["/app/.venv/bin/uvicorn", "api_with_inspection:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "600"]
