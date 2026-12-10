@@ -8,7 +8,6 @@ from uuid import UUID
 from preference_document import preference_fields, patch_preference
 from fastapi import APIRouter, Header, HTTPException
 from pydantic import BaseModel, Field
-from sqlalchemy import select
 
 router = APIRouter(prefix="/internal/preferences")
 
@@ -31,6 +30,7 @@ def authorize(value):
 @router.get("/{space_id}")
 async def controls(space_id: UUID, authorization: str | None = Header(default=None)):
     authorize(authorization)
+    from sqlalchemy import select
     from acontext_core.infra.db import DB_CLIENT
     from acontext_core.schema.orm import AgentSkill
     from acontext_core.service.data import learning_space as LS
@@ -62,6 +62,7 @@ async def correct(space_id: UUID, skill_id: UUID, change: Correction, authorizat
         raise HTTPException(400, "Unknown preference action")
     if change.action == "edit" and change.summary is not None and not change.summary.strip():
         raise HTTPException(400, "Summary cannot be empty")
+    from sqlalchemy import select
     from acontext_core.infra.db import DB_CLIENT
     from acontext_core.schema.orm import AgentSkill, LearningSpace
     from acontext_core.service.data import learning_space as LS
