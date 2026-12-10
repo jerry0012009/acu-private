@@ -1,4 +1,6 @@
+import asyncio
 import os
+from contextlib import nullcontext
 from datetime import datetime, timezone
 from typing import Any
 from uuid import uuid4
@@ -15,6 +17,7 @@ async def report_learning_event(
     *,
     task_id: object | None = None,
     payload: dict[str, Any] | None = None,
+    snapshot_context: tuple[object, bytes | None] | None = None,
 ) -> None:
     url = os.getenv("ACU_LEARNING_EVENT_URL", "").strip()
     token = os.getenv("ACU_LEARNING_EVENT_TOKEN", "").strip()
@@ -33,13 +36,22 @@ async def report_learning_event(
         body["task_id"] = str(task_id)
 
     try:
-        async with httpx.AsyncClient(timeout=20.0) as client:
-            response = await client.post(
-                url,
-                json=body,
-                headers={"Authorization": f"Bearer {token}"},
-            )
-            response.raise_for_status()
+        from learning_snapshot import snapshot_scope
+
+        scope = (
+            snapshot_scope(snapshot_context[0], learning_space_id, snapshot_context[1])
+            if snapshot_context else nullcontext()
+        )
+        with scope as reference:
+            if reference:
+                body["snapshot_ref"] = reference
+            async with asyncio.timeout(20), httpx.AsyncClient(timeout=20.0) as client:
+                response = await client.post(
+                    url,
+                    json=body,
+                    headers={"Authorization": f"Bearer {token}"},
+                )
+                response.raise_for_status()
     except Exception as error:
         LOG.warning(
             "acu.learning_event_report_failed",
