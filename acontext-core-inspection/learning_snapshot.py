@@ -13,6 +13,10 @@ MAX_ROWS = 4096
 MAX_BYTES = 8 * 1024 * 1024
 active_snapshots = {}
 
+# Only allow an optional UTF-8 charset. Other parameters and encodings stay
+# on the file API path. Keep the original MIME and exact bytes in the snapshot.
+UTF8_SUFFIX = r'[ \t]*(;[ \t]*charset[ \t]*=[ \t]*(utf-8|"utf-8")[ \t]*)?$'
+
 
 @contextmanager
 def snapshot_scope(project_id, space_id, user_kek):
@@ -37,8 +41,12 @@ async def read_rows(project_id, space_id):
                        link.id IS NOT NULL AND disk.id IS NULL AS invalid_link,
                        artifact.asset_meta->>'mime' AS mime,
                        artifact.asset_meta->>'sha256' AS sha256,
-                       CASE WHEN lower(artifact.filename) ~ '\\.(md|markdown)$'
-                                  AND artifact.asset_meta->>'mime' IN ('text/markdown','text/plain')
+                       CASE WHEN jsonb_typeof(artifact.asset_meta->'content') = 'string'
+                                 AND nullif(artifact.asset_meta->>'sha256', '') IS NOT NULL
+                                 AND ((artifact.filename ~* '\\.(md|markdown)$'
+                                       AND artifact.asset_meta->>'mime' ~* :markdown_mime)
+                                      OR (artifact.filename ~* '\\.json$'
+                                          AND artifact.asset_meta->>'mime' ~* :json_mime))
                             THEN artifact.asset_meta->>'content' END AS content
                 FROM learning_spaces space
                 LEFT JOIN learning_space_skills link ON link.learning_space_id = space.id
@@ -61,8 +69,14 @@ async def read_rows(project_id, space_id):
         """), {
             "space_id": space_id, "project_id": project_id,
             "row_limit": MAX_ROWS + 1, "byte_limit": MAX_BYTES,
+            "markdown_mime": "^text/(markdown|plain)" + UTF8_SUFFIX,
+            "json_mime": "^application/json" + UTF8_SUFFIX,
         })
         return rows.mappings().all()
+
+
+def reject_non_json_number(_):
+    raise ValueError("Invalid JSON number")
 
 
 def serialize_snapshot(rows, user_kek, decode_content):
@@ -90,6 +104,9 @@ def serialize_snapshot(rows, user_kek, decode_content):
             content = decode_content(row["content"], user_kek)
             if hashlib.sha256(content.encode()).hexdigest() != row["sha256"]:
                 raise ValueError("Invalid artifact digest")
+            if row["filename"].lower().endswith(".json"):
+                # The file API validates JSON but returns the original string.
+                json.loads(content, parse_constant=reject_non_json_number)
             file["content"] = content
         skill["files"].append(file)
     result = json.dumps(list(skills.values()), ensure_ascii=False, separators=(",", ":")).encode()
