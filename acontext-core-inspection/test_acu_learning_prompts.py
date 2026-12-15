@@ -21,6 +21,21 @@ FILM_SPACE_ID = "b938acba-ba53-48ab-8a6e-a148c6b8099c"
 
 
 class LearningSpacePromptIsolationTest(unittest.TestCase):
+    def test_tapnow_only_uses_general_methods(self):
+        with patch.dict(os.environ, {FILM_SPACE_ENV: FILM_SPACE_ID}):
+            for builder in (distillation_prompt_for_space, skill_learner_prompt_for_space):
+                original = builder("", FILM_SPACE_ID)
+                account = builder("", "ordinary")
+                self.assertIn("例如提取纯环境素材", original)
+                with patch("learning_budget.trusted", return_value=True):
+                    template = builder("", FILM_SPACE_ID)
+                    self.assertEqual(account, builder("", "ordinary"))
+                    for marker in ("纯环境素材", "水滴", "手机", "道路", "胎痕", "反射", "网格", "亚克力", "雨林"):
+                        self.assertNotIn(marker, template)
+                    for field in ("review", "transfer_test", "counter_condition", "source_id/quote", "image_id/observation"):
+                        self.assertIn(field, template)
+                self.assertEqual(original, builder("", FILM_SPACE_ID))
+
     def test_team_review_covers_experience_mechanism_and_future_transfer(self):
         from acu_learning_prompts import FILM_DISTILLATION_PROMPT, FILM_SKILL_LEARNER_PROMPT, FILM_DISTILL_TOOL_FUNCTION
         for prompt in (FILM_DISTILLATION_PROMPT, FILM_SKILL_LEARNER_PROMPT):

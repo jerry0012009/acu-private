@@ -7,6 +7,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 import asyncpg
+from learning_budget import usage_context
 
 from acontext_core.telemetry.log import get_logging_contextvars
 
@@ -71,7 +72,7 @@ class AcontextUsageLedger:
             return
         try:
             item = dict(fields)
-            item["_logging_context"] = get_logging_contextvars()
+            item["_logging_context"] = usage_context(get_logging_contextvars())
             self._queue.put_nowait(item)
         except asyncio.QueueFull:
             self._failures += 1
