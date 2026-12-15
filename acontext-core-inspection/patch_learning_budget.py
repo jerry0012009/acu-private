@@ -42,10 +42,30 @@ patch("service/skill_learner.py", [
      "        ttl_seconds=budget.lock_ttl(DEFAULT_CORE_CONFIG.skill_learn_lock_ttl_seconds),"),
     ("lock_ttl_seconds=DEFAULT_CORE_CONFIG.skill_learn_lock_ttl_seconds,",
      "lock_ttl_seconds=budget.lock_ttl(DEFAULT_CORE_CONFIG.skill_learn_lock_ttl_seconds),"),
+    ('            async with DB_CLIENT.get_session_context() as db_session:\n                for sid in all_session_ids:',
+     '            if budget.writer_committed():\n                return\n'
+     '            async with DB_CLIENT.get_session_context() as db_session:\n                for sid in all_session_ids:'),
+    ('        wide["agent_outcome"] = "error"',
+     '        if budget.writer_committed():\n            raise\n        wide["agent_outcome"] = "error"'),
 ])
 patch("llm/agent/skill_learner.py", [
     ("max_contexts = DEFAULT_CORE_CONFIG.skill_learn_max_contexts_per_agent_run",
      "max_contexts = 0 if budget.trusted() else DEFAULT_CORE_CONFIG.skill_learn_max_contexts_per_agent_run"),
+    ("        while already_iterations < max_iterations:",
+     "        from learning_writer import WriterEdits\n        edits = WriterEdits()\n"
+     "        while already_iterations < max_iterations:"),
+    ("            async with DB_CLIENT.get_session_context() as db_session:",
+     "            async with edits.turn(DB_CLIENT) as db_session:"),
+    ("                for tool_call in use_tools:",
+     "                ctx = await edits.context(ctx)\n                for tool_call in use_tools:"),
+    ("await tool.handler(ctx, tool_arguments)", "await edits.call(tool, ctx, tool_arguments)"),
+    ("    except BaseException as e:",
+     '        await edits.commit(DB_CLIENT, wide.get("session_id"))\n    except BaseException as e:'),
+])
+patch("service/data/artifact.py", [
+    ("    response = await S3_CLIENT.upload_object(\n        s3_key, content_bytes,",
+     "    from learning_writer import upload\n"
+     "    s3_key, response = await upload(\n        S3_CLIENT, s3_key, content_bytes,"),
 ])
 patch("llm/complete/openai_sdk.py", [
     ("await openai_async_client.chat.completions.create(",

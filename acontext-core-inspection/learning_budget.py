@@ -12,6 +12,8 @@ DISTILL = "learning.skill.distill.entry"
 WRITER = "learning.skill.agent.entry"
 LIMITS = {DISTILL: 330, WRITER: 840}
 SDK_SECONDS = 260  # Private relay terminates at 240s.
+RELAY_MARGIN = 20
+MIN_RELAY_MS = 10_000
 RECEIPT_SECONDS = 35  # 20s learning callback, DB commit and MQ publish/unlock.
 MODEL = "gpt-6.2-sol"
 
@@ -25,6 +27,8 @@ class Delivery:
     trusted: bool = False
     claim: str | None = None
     redelivered: bool = False
+    timeout_header: bool = False
+    writer_committed: bool = False
 
 
 _delivery = ContextVar("learning_delivery", default=None)
@@ -54,6 +58,9 @@ async def authorized(config, session, space):
             return False
         if (isinstance(policy, dict) and policy.get("enabled") is True and
                 policy.get("model") == MODEL and policy.get("effort") == "high"):
+            delivery = _delivery.get()
+            if delivery is not None:
+                delivery.timeout_header = policy.get("learningTimeoutHeader") is True
             return True
         raise ValueError("Invalid private learning policy")
 
@@ -68,11 +75,21 @@ async def begin(body, space):
     if delivery is None:
         return True
     delivery.space = space
+    key = f"acu.tapnow.{delivery.queue}.{body.project_id}.{space}.{body.session_id}.{body.task_id}"
+    # A previous claim survives policy changes, a Router rollback and even a
+    # change of configured film space. It can suppress work, never grant it.
+    if delivery.redelivered or is_film_space(space):
+        async with REDIS_CLIENT.get_client_context() as client:
+            previous = await client.get(key)
+            if previous is not None:
+                if delivery.redelivered:
+                    return await wait_for_receipt(delivery, client, key, previous)
+                get_wide_event()["tapnow_claimed"] = False
+                return False
     if not is_film_space(space) or not await authorized(config, body.session_id, space):
         return True
 
     # Never extend a shared consumer config. The clock includes lookup time.
-    key = f"acu.tapnow.{delivery.queue}.{body.project_id}.{space}.{body.session_id}.{body.task_id}"
     async with REDIS_CLIENT.get_client_context() as client:
         until = int(time.time()) + LIMITS[delivery.queue] + RECEIPT_SECONDS
         if await client.set(key, str(until), nx=True, ex=config.mq_default_message_ttl_seconds):
@@ -80,19 +97,23 @@ async def begin(body, space):
             delivery.trusted = True
             delivery.timer.reschedule(delivery.started + LIMITS[delivery.queue])
         elif delivery.redelivered:
-            # A broker redelivery can outlive a disconnected consumer. Wait for
-            # its receipt, then fail an abandoned claim without resending work.
-            delivery.trusted = True
-            delivery.timer.reschedule(delivery.started + LIMITS[delivery.queue] + RECEIPT_SECONDS + 5)
-            while True:
-                previous = await client.get(key)
-                if previous == "done":
-                    break
-                if previous is None or int(previous) <= time.time():
-                    raise TimeoutError("Interrupted learning delivery")
-                await asyncio.sleep(1)
+            return await wait_for_receipt(delivery, client, key, await client.get(key))
     get_wide_event()["tapnow_claimed"] = bool(delivery.claim)
     return bool(delivery.claim)
+
+
+async def wait_for_receipt(delivery, client, key, previous):
+    delivery.timer.reschedule(delivery.started + LIMITS[delivery.queue] + RECEIPT_SECONDS + 5)
+    while previous != "done":
+        if previous is None or int(previous) <= time.time():
+            raise InterruptedDelivery("Interrupted learning delivery")
+        await asyncio.sleep(1)
+        previous = await client.get(key)
+    return False
+
+
+class InterruptedDelivery(TimeoutError):
+    pass
 
 
 async def run_handler(config, body, message, attempt):
@@ -111,10 +132,11 @@ async def run_handler(config, body, message, attempt):
             await config.handler(body, message)
     except Exception as error:
         # A paid request or a committed tool may already exist. Never replay it.
-        if not delivery.trusted and attempt < config.max_retries:
+        exhausted = delivery.trusted or isinstance(error, InterruptedDelivery)
+        if not exhausted and attempt < config.max_retries:
             raise
         await terminal_failure(body, delivery, error)
-        if not delivery.trusted:
+        if not exhausted:
             raise
         get_wide_event()["learning_terminal_failure"] = type(error).__name__
     finally:
@@ -162,14 +184,23 @@ async def terminal_failure(body, delivery, error):
 async def complete(create, *, timeout, **kwargs):
     if not trusted():
         return await create(timeout=timeout, **kwargs)
-    # HTTP read timeouts reset on every chunk. Also enforce a wall clock limit
-    # and reserve enough time to finish a whole call before starting another.
+    # Only a Router advertising the shorter single-shot deadline may receive a
+    # partial round. The SDK wall clock always covers the relay plus transport.
     loop = asyncio.get_running_loop()
-    deadline = loop.time() + SDK_SECONDS
-    if deadline + RECEIPT_SECONDS > _delivery.get().timer.when():
-        raise TimeoutError("Insufficient learning budget for another relay call")
+    delivery = _delivery.get()
+    now = loop.time()
+    remaining = delivery.timer.when() - now - RECEIPT_SECONDS
+    seconds = SDK_SECONDS
+    if remaining < SDK_SECONDS:
+        relay_ms = int((remaining - RELAY_MARGIN) * 1000)
+        if delivery.queue != WRITER or not delivery.timeout_header or relay_ms < MIN_RELAY_MS:
+            raise TimeoutError("Insufficient learning budget for another relay call")
+        kwargs["extra_headers"] = {**(kwargs.get("extra_headers") or {}),
+                                   "x-acu-learning-timeout-ms": str(relay_ms)}
+        seconds = relay_ms / 1000 + RELAY_MARGIN
+    deadline = now + seconds
     async with asyncio.timeout_at(deadline):
-        response = await create(timeout=SDK_SECONDS, **kwargs)
+        response = await create(timeout=seconds, **kwargs)
     if loop.time() >= deadline:
         raise TimeoutError("Late learning response")
     return response
@@ -185,6 +216,11 @@ def usage_context(context):
     if trusted():
         return {**context, "learning_space_id": str(_delivery.get().space)}
     return context
+
+
+def writer_committed():
+    delivery = _delivery.get()
+    return bool(delivery and delivery.writer_committed)
 
 
 def lock_ttl(default):

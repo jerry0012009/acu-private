@@ -33,7 +33,7 @@ COPY deployment.py /app/deployment.py
 COPY preference_quality.py /app/acontext_core/llm/prompt/preference_quality.py
 COPY patch_preference_quality.py /app/patch_preference_quality.py
 RUN /app/.venv/bin/python /app/patch_preference_quality.py
-COPY learning_budget.py patch_learning_budget.py /app/
+COPY learning_budget.py learning_writer.py patch_learning_budget.py /app/
 RUN /app/.venv/bin/python /app/patch_learning_budget.py
 
 CMD ["/app/.venv/bin/uvicorn", "api_with_inspection:app", "--host", "0.0.0.0", "--port", "8000", "--timeout-keep-alive", "600"]

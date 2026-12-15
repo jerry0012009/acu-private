@@ -14,7 +14,7 @@ class LearningBudgetTest(unittest.IsolatedAsyncioTestCase):
     def setUp(self):
         self.config = NS(llm_base_url="http://relay/internal/private-acu/llm/v1/",
                          llm_api_key="fixture", llm_sdk="openai", mq_default_message_ttl_seconds=604800)
-        self.client = NS(set=AsyncMock(return_value=True), get=AsyncMock(return_value="done"))
+        self.client = NS(set=AsyncMock(return_value=True), get=AsyncMock(return_value=None))
         self.body = NS(session_id="session", task_id="task", project_id="project")
         self.enterContext(patch.dict(sys.modules, {
             "acontext_core.env": NS(DEFAULT_CORE_CONFIG=self.config),
@@ -95,6 +95,7 @@ class LearningBudgetTest(unittest.IsolatedAsyncioTestCase):
 
     async def test_redelivery_receipt_and_abandoned_claim_never_replay(self):
         self.client.set.return_value = False
+        self.client.get.return_value = "done"
         async def handler(body, message):
             self.assertFalse(await budget.begin(body, "film"))
 
@@ -106,3 +107,48 @@ class LearningBudgetTest(unittest.IsolatedAsyncioTestCase):
             await budget.run_handler(config, self.body, NS(redelivered=True), 0)
             failed.assert_awaited_once()
             self.assertIsInstance(failed.await_args.args[-1], TimeoutError)
+
+    async def test_redelivery_on_rollback_and_disabled_session(self):
+        paid = AsyncMock()
+
+        async def handler(body, message):
+            if await budget.begin(body, "film"):
+                await budget.complete(paid, timeout=96)
+
+        config = NS(queue_name=budget.DISTILL, timeout=96, max_retries=1, handler=handler)
+        for status, payload in ((404, {}), (200, {"enabled": False})):
+            response = httpx.Response(status, json=payload, request=httpx.Request("POST", "http://relay"))
+            with self.subTest(status=status), patch.object(budget, "terminal_failure") as failed, \
+                    patch.object(httpx.AsyncClient, "post", return_value=response):
+                paid.reset_mock()
+                for claim in ("done", "10"):
+                    self.client.get.return_value = claim
+                    await budget.run_handler(config, self.body, NS(redelivered=True), 0)
+                    paid.assert_not_awaited()
+                failed.assert_awaited_once()
+                self.client.get.return_value = None
+                await budget.run_handler(config, self.body, NS(redelivered=True), 0)
+                paid.assert_awaited_once_with(timeout=96)
+
+    async def test_writer_elapsed_579_961s_and_minimum_remaining(self):
+        loop = asyncio.get_running_loop()
+        now = loop.time()
+        create = AsyncMock()
+        delivery = budget.Delivery(budget.WRITER, asyncio.timeout_at(now + 840), now, trusted=True)
+        token = budget._delivery.set(delivery)
+        self.addCleanup(budget._delivery.reset, token)
+        response = httpx.Response(200, request=httpx.Request("POST", "http://relay"), json={
+            "enabled": True, "model": budget.MODEL, "effort": "high", "learningTimeoutHeader": True,
+        })
+        with patch.object(httpx.AsyncClient, "post", return_value=response):
+            self.assertTrue(await budget.authorized(self.config, "session", "film"))
+        with patch.object(loop, "time", return_value=now + 579.961):
+            await budget.complete(create, timeout=300, extra_headers={"x-opencode-session": "session"})
+            kwargs = create.await_args.kwargs
+            self.assertEqual(kwargs["extra_headers"]["x-opencode-session"], "session")
+            relay = int(kwargs["extra_headers"]["x-acu-learning-timeout-ms"])
+            self.assertIn(relay, (205038, 205039))
+            self.assertEqual(kwargs["timeout"], relay / 1000 + 20)
+        with patch.object(loop, "time", return_value=now + 775.001), self.assertRaises(TimeoutError):
+            await budget.complete(create, timeout=300)
+        create.assert_awaited_once()
